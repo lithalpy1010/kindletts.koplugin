@@ -1,4 +1,4 @@
-# 全文朗讀插件 (`kindletts.koplugin` v1.8.2)
+# 全文朗讀(`kindletts.koplugin` v1.8.2)
 
 專為 **KOReader（越獄 Kindle、Android 手機、Android 墨水屏閱讀器）** 打造的輕量級純 Lua 雲端全文朗讀（TTS）插件。  
 體積僅約 **66 KB**，無需內嵌大型離線語音模型，免 `curl`、在 Android 上零 `fork()` 並直接透過系統內建喇叭或耳機播放，提供接近真人主播的自然跨頁連續聽書體驗。
