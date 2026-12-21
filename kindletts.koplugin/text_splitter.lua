@@ -423,7 +423,10 @@ function TextSplitter.split(raw_text, opts)
 
     -- Merge consecutive short sentences AND absorb trailing short orphan fragments
     -- (prevents tiny <=8 char or mid-sentence cut-off fragments at page bottoms that
-    -- cause awkward pauses or Gemini finishReason: OTHER)
+    -- cause awkward pauses or Gemini finishReason: OTHER).
+    -- When `opts.one_sentence_per_chunk` is true (real-time underline mode), keep each
+    -- sentence separate for 100% exact sentence-level underline sync, only absorbing tiny <=6-char orphans.
+    local one_per_chunk = opts.one_sentence_per_chunk and true or false
     local merged = {}
     for idx, seg in ipairs(raw_segments) do
         local prev = merged[#merged]
@@ -432,12 +435,19 @@ function TextSplitter.split(raw_text, opts)
             local seg_len = TextSplitter.utf8Len(seg)
             local is_last = (idx == #raw_segments)
             local cap = is_last and (max_chars + 40) or max_chars
-            local is_trailing_orphan = is_last and (
-                seg_len <= math.min(8, min_chars)
-                or (seg_len < min_chars and not PARA_END[lastUtf8Char(seg)])
-            )
-            local should_merge = (prev_len < min_chars and (prev_len + seg_len + 1) <= max_chars)
-                or (is_trailing_orphan and (prev_len + seg_len + 1) <= cap)
+            local should_merge
+            if one_per_chunk then
+                local is_tiny_orphan = (is_last and seg_len <= 6)
+                    or (seg_len <= 4 and not PARA_END[lastUtf8Char(seg)])
+                should_merge = is_tiny_orphan and (prev_len + seg_len + 1) <= cap
+            else
+                local is_trailing_orphan = is_last and (
+                    seg_len <= math.min(8, min_chars)
+                    or (seg_len < min_chars and not PARA_END[lastUtf8Char(seg)])
+                )
+                should_merge = (prev_len < min_chars and (prev_len + seg_len + 1) <= max_chars)
+                    or (is_trailing_orphan and (prev_len + seg_len + 1) <= cap)
+            end
             if should_merge then
                 merged[#merged] = joinTwoFragments(prev, seg)
             else

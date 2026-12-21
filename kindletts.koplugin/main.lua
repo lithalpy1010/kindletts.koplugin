@@ -106,16 +106,21 @@ function KindleTTS:init()
     self.prefetched_page = nil
     self.playing_poll_count = 0
 
-    -- Cross-page deduplication & proactive early visual page-turn tracking
+    -- Cross-page deduplication, early visual page-turn & optional underline tracking
     self.page_consumed_prefix = {}
     self.last_spoken_page = nil
     self.last_spoken_text = nil
     self.current_page_full_text = nil
     self.speaking_page = nil
+    self.current_page_borrowed_text = ""
     self.current_page_borrowed_len = 0
     self.current_page_last_visible_ratio = 1.0
     self.early_flip_at_ms = nil
     self.early_flipped_to_page = nil
+    self.underline_cursor = 1
+    self._underlined_page = nil
+    self._saved_temp_drawer = nil
+    self._turning_page = false
 
     self:onDispatcherRegisterActions()
     if self.ui and self.ui.menu then
@@ -424,6 +429,14 @@ function KindleTTS:getChunkSplitOptions()
         max_c = math.min(max_c, 200)
         min_c = math.min(min_c, 60)
     end
+    if self.settings:get("underline_reading") then
+        -- One sentence per chunk gives 100% exact sentence-level underline sync with zero drift
+        return {
+            max_chars = math.min(max_c, 160),
+            min_chars = 1,
+            one_sentence_per_chunk = true,
+        }
+    end
     return {
         max_chars = max_c,
         min_chars = min_c,
@@ -503,6 +516,7 @@ function KindleTTS:loadCurrentPageAndSpeak(override_sentence_idx, preloaded_plan
     self.speaking_page = cur_page
     self.early_flip_at_ms = nil
     self.early_flipped_to_page = nil
+    self.underline_cursor = 1
 
     local plan = preloaded_plan
     if type(plan) ~= "table" or type(plan.chunks) ~= "table" then
@@ -522,6 +536,7 @@ function KindleTTS:loadCurrentPageAndSpeak(override_sentence_idx, preloaded_plan
 
     local chunks = plan.chunks
     self.current_page_full_text = plan.full_text
+    self.current_page_borrowed_text = plan.consumed_for_next or ""
     self.current_page_borrowed_len = tonumber(plan.borrowed_len) or 0
     self.current_page_last_visible_ratio = tonumber(plan.last_chunk_visible_ratio) or 1.0
     if plan.consumed_for_next and plan.consumed_for_next ~= "" then
@@ -675,6 +690,60 @@ function KindleTTS:armEarlyVisualPageTurn(audio_path)
     self.early_flip_at_ms = flip_ms
 end
 
+-- ============================================================================
+-- Optional Real-Time Underline Highlight (KOReader native `underscore` temp layer)
+-- Inspired by joey5403/mimo-tts.koplugin
+-- ============================================================================
+
+function KindleTTS:clearUnderline()
+    local view = self.ui and self.ui.view
+    if view and view.highlight then
+        if self._underlined_page and type(view.highlight.temp) == "table" then
+            view.highlight.temp[self._underlined_page] = nil
+        end
+        if self._saved_temp_drawer ~= nil then
+            view.highlight.temp_drawer = self._saved_temp_drawer
+            self._saved_temp_drawer = nil
+        end
+    end
+    self._underlined_page = nil
+    if self.ui and self.ui.document and UIManager and type(UIManager.setDirty) == "function" then
+        pcall(UIManager.setDirty, UIManager, self.ui.dialog or self.ui, "ui")
+    end
+end
+
+function KindleTTS:showUnderlineForText(page, text, reset_cursor)
+    if not self.settings:get("underline_reading") then
+        return false
+    end
+    local view = self.ui and self.ui.view
+    if not (view and view.highlight and type(view.highlight.temp) == "table") then
+        return false
+    end
+    if type(text) ~= "string" or text == "" then
+        return false
+    end
+    local cursor = reset_cursor and 1 or (self.underline_cursor or 1)
+    local boxes, next_cursor = TextExtractor.getUnderlineBoxes(self.ui, page, text, cursor)
+    if not boxes or #boxes == 0 then
+        return false
+    end
+    if self._saved_temp_drawer == nil then
+        self._saved_temp_drawer = view.highlight.temp_drawer
+    end
+    view.highlight.temp_drawer = "underscore"
+    if self._underlined_page and type(view.highlight.temp) == "table" then
+        view.highlight.temp[self._underlined_page] = nil
+    end
+    view.highlight.temp[page] = boxes
+    self._underlined_page = page
+    self.underline_cursor = next_cursor or cursor
+    if UIManager and type(UIManager.setDirty) == "function" then
+        pcall(UIManager.setDirty, UIManager, self.ui.dialog or self.ui, "ui")
+    end
+    return true
+end
+
 function KindleTTS:maybeEarlyVisualPageTurn()
     if not self.early_flip_at_ms or self.early_flipped_to_page then
         return false
@@ -697,8 +766,19 @@ function KindleTTS:maybeEarlyVisualPageTurn()
         self:prefetchNextPage()
     end
 
+    self:clearUnderline()
+    self.underline_cursor = 1
+    self._turning_page = true
     self.ui:handleEvent(Event:new("GotoViewRel", 1))
+    self._turning_page = false
     self.early_flipped_to_page = speaking_page + 1
+
+    -- Seamlessly continue underlining the borrowed sentence tail on Page N+1 while audio finishes!
+    if self.settings:get("underline_reading")
+        and type(self.current_page_borrowed_text) == "string"
+        and self.current_page_borrowed_text ~= "" then
+        self:showUnderlineForText(speaking_page + 1, self.current_page_borrowed_text, true)
+    end
     return true
 end
 
@@ -721,6 +801,13 @@ function KindleTTS:startReadyJob(job)
     self.state = "playing"
     self.playing_poll_count = 0
 
+    local cur_page = self.speaking_page or TextExtractor.getPageInfo(self.ui)
+    if self.settings:get("underline_reading") then
+        self:showUnderlineForText(cur_page, self.sentences[self.sentence_idx], false)
+    elseif self._underlined_page then
+        self:clearUnderline()
+    end
+
     -- Arm proactive early visual page turn if this is the final chunk of the current page
     self:armEarlyVisualPageTurn(job.path)
 
@@ -732,7 +819,6 @@ function KindleTTS:startReadyJob(job)
     end
 
     -- Persist progress AFTER audio playback has already started so disk flush never blocks audio
-    local cur_page = self.speaking_page or TextExtractor.getPageInfo(self.ui)
     self.settings:saveBookProgress(self:getBookPath(), cur_page, self.sentence_idx)
 
     self:schedulePoll()
@@ -921,13 +1007,17 @@ function KindleTTS:turnToNextPage()
     self.state = "turning_page"
     self.early_flip_at_ms = nil
     self.early_flipped_to_page = nil
+    self:clearUnderline()
+    self.underline_cursor = 1
     local prev_page = TextExtractor.getPageInfo(self.ui)
     local pref = self.prefetched_page
     local has_prefetched_next = (pref ~= nil and pref.page == prev_page + 1 and type(pref.chunks) == "table" and #pref.chunks > 0)
     local delay = has_prefetched_next and FAST_PREFETCH_TURN_DELAY_SEC or PAGE_TURN_DELAY_SEC
 
     -- Official KOReader event for turning forward 1 page across both ReaderRolling & ReaderPaging
+    self._turning_page = true
     self.ui:handleEvent(Event:new("GotoViewRel", 1))
+    self._turning_page = false
 
     if self.page_turn_task then
         UIManager:unschedule(self.page_turn_task)
@@ -963,6 +1053,7 @@ function KindleTTS:pauseReading()
     end
     self:unscheduleTasks()
     self.player:stop()
+    self:clearUnderline()
     local was_early_flipped = (self.early_flipped_to_page ~= nil)
     self.early_flip_at_ms = nil
     self.early_flipped_to_page = nil
@@ -988,6 +1079,7 @@ function KindleTTS:resumeReading()
         return
     end
     self:setStandbyPrevented(true)
+    self.underline_cursor = 1
     if #self.sentences > 0 and self.sentence_idx >= 1 and self.sentence_idx <= #self.sentences then
         self:speakCurrentSentence()
     else
@@ -999,6 +1091,7 @@ function KindleTTS:stopReading(show_notice)
     self:unscheduleTasks()
     self.player:stop()
     self.tts:cancelAll()
+    self:clearUnderline()
     self.state = "idle"
     self.current_job = nil
     self.sleep_deadline = nil
@@ -1009,10 +1102,12 @@ function KindleTTS:stopReading(show_notice)
     self.last_spoken_text = nil
     self.current_page_full_text = nil
     self.speaking_page = nil
+    self.current_page_borrowed_text = ""
     self.current_page_borrowed_len = 0
     self.current_page_last_visible_ratio = 1.0
     self.early_flip_at_ms = nil
     self.early_flipped_to_page = nil
+    self.underline_cursor = 1
     self:setStandbyPrevented(false)
     if show_notice then
         UIPanel.showToast(_("已停止朗讀"), 1.5)
@@ -1044,6 +1139,7 @@ function KindleTTS:prevSentence()
     self:unscheduleTasks()
     self.player:stop()
     self.early_flip_at_ms = nil
+    self.underline_cursor = 1
     self.sentence_idx = math.max(1, self.sentence_idx - 1)
     self:setStandbyPrevented(true)
     self:speakCurrentSentence()
@@ -1094,11 +1190,29 @@ end
 -- KOReader Lifecycle Hooks
 -- ============================================================================
 
+function KindleTTS:onPageUpdate()
+    if not self._turning_page then
+        TextExtractor.clearUnderlineCache()
+        self:clearUnderline()
+    end
+end
+
+function KindleTTS:onFontSizeUpdate()
+    TextExtractor.clearUnderlineCache()
+    self:clearUnderline()
+end
+
+function KindleTTS:onSetDimensions()
+    TextExtractor.clearUnderlineCache()
+    self:clearUnderline()
+end
+
 function KindleTTS:onCloseDocument()
     if self.voice_sync_task then
         UIManager:unschedule(self.voice_sync_task)
         self.voice_sync_task = nil
     end
+    TextExtractor.clearUnderlineCache()
     self:stopReading(false)
 end
 
@@ -1620,6 +1734,19 @@ function KindleTTS:addToMainMenu(menu_items)
                         checked_func = function() return self.settings:get("auto_page_turn") == true end,
                         callback = function()
                             self.settings:set("auto_page_turn", not self.settings:get("auto_page_turn"))
+                        end,
+                    },
+                    {
+                        text = _("朗讀底線標示"),
+                        checked_func = function() return self.settings:get("underline_reading") == true end,
+                        keep_menu_open = true,
+                        callback = function()
+                            local nv = not self.settings:get("underline_reading")
+                            self.settings:set("underline_reading", nv)
+                            if not nv then
+                                self:clearUnderline()
+                            end
+                            UIPanel.showToast(nv and _("已開啟朗讀底線標示") or _("已關閉朗讀底線標示"), 2)
                         end,
                     },
                     {

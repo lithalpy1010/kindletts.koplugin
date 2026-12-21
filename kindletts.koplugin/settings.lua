@@ -43,6 +43,7 @@ Settings.DEFAULTS = {
     speed = 1.0,               -- 0.5 to 2.0
     auto_page_turn = true,     -- Automatically advance pages until end of book
     prevent_standby = true,    -- Keep device awake while reading aloud
+    underline_reading = true,  -- Real-time per-sentence underline using KOReader native underscore highlight
     show_status_toast = false, -- Show brief toast when turning pages
     max_empty_pages = 8,       -- Max consecutive image/blank pages to skip automatically
 
