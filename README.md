@@ -134,6 +134,15 @@ luajit tests/run_tests.lua
 
 ---
 
+## 致謝（Acknowledgments）
+
+- 特別感謝 [@joey5403](https://github.com/joey5403) 所開發的 **[mimo-tts.koplugin](https://github.com/joey5403/mimo-tts.koplugin)**，本插件 v1.9.0 的「**可開關即時底線標示**」設計靈感源自該專案的優異作法：
+  - 使用不破壞 CREngine 頁面渲染快取的安全 XPointer API（`getNextVisibleWordEnd`、`getTextFromXPointer`、`getScreenBoxesFromPositions`）定位句子座標，避免觸發整頁重繪。
+  - 直接復用 KOReader 內建暫時高亮層 `view.highlight.temp`（`temp_drawer = "underscore"`）搭配 `"ui"` 局部刷新，達成輕量、低殘影的逐句同步底線效果。
+- 感謝 **[KOReader](https://github.com/koreader/koreader)** 開源社群打造極具彈性的電子書閱讀器與插件架構。
+
+---
+
 ## 授權條款
 
 本專案採用 [MIT License](LICENSE) 釋出。
